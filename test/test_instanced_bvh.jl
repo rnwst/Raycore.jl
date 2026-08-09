@@ -593,6 +593,11 @@ end
 # ==============================================================================
 
 @testset "TLAS Type Stability" begin
+    # Ensure type-stable TLAS constructor to enable JuliaC trimming for CPU
+    # backend only.
+    mutable_tlas = @inferred Raycore.TLAS(KernelAbstractions.CPU())
+    @test typeof(mutable_tlas) === Raycore.TLAS{KernelAbstractions.CPU}
+
     # Create triangle with concrete metadata type
     v1, v2, v3 = Point3f(0, 0, 0), Point3f(1, 0, 0), Point3f(0, 1, 0)
     tri = RTriangle(

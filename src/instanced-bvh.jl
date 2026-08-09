@@ -192,14 +192,13 @@ Per-BLAS backing GPU arrays.  Field ownership transitively keeps the
 isbits device pointers stored in `blas_array` (and the flat arrays used
 by StaticTLAS) remain valid.
 
-`primitives` is left at the bare `AbstractVector` bound rather than
-`AbstractVector{<:Triangle}` because differently-parameterized
-`Triangle{TMetadata}` subtypes need to coexist across BLASes; the tighter
-bound forces a UnionAll that doesn't help dispatch.
+All BLASes in a mutable TLAS use the same concrete triangle type. This is
+required by the flat primitive array used for traversal and keeps management
+operations type-stable.
 """
-struct BLASArrays
-    nodes::AbstractVector{BVHNode2}
-    primitives::AbstractVector
+struct BLASArrays{N<:AbstractVector{BVHNode2},T<:Triangle,P<:AbstractVector{T}}
+    nodes::N
+    primitives::P
 end
 
 """
@@ -261,19 +260,9 @@ static = adapt(backend, tlas)  # Reads tlas.static_tlas — cheap, call per disp
 mutable struct TLAS{Backend} <: AbstractAccel
     backend::Backend
 
-    # Backend arrays for kernel traversal (GPU from start).  Field types are
-    # bounded by the abstract element type so `tlas.instances[i]` returns a
-    # concrete `InstanceDescriptor` without boxing, while still allowing the
-    # backing array to be reallocated to a different concrete container (e.g.
-    # `Vector` ↔ `LavaArray`) across `sync!`.  The container itself stays
-    # abstract because `KA.allocate` returns backend-specific types we don't
-    # want to fix at struct definition.
     nodes::AbstractVector{BVHNode2}             # rebuilt on sync!
     instances::AbstractVector{InstanceDescriptor}  # direct GPU append
-    # `blas_array` is a backend array of isbits `BLAS{NodeArr,TriArr}`.  Element
-    # type varies by mesh metadata, so no tighter bound; `nothing` until the
-    # first `push!` because the concrete BLAS type isn't known at construction.
-    blas_array::Union{Nothing, AbstractVector}
+    blas_array::AbstractVector
 
     root_aabb::Bounds3
 
@@ -285,19 +274,19 @@ mutable struct TLAS{Backend} <: AbstractAccel
     # `blas_storage` transitively pins every BLAS's `nodes` / `primitives`
     # buffer, so the isbits pointers stored in `blas_array` stay valid as
     # long as the TLAS does.
-    blas_storage::Vector{BLASArrays}
+    blas_storage::AbstractVector{<:BLASArrays}
 
     # Flat BLAS arrays for StaticTLAS traversal (built during sync!, kept alive for isbits pointers).
     # `nothing` before the first `build_flat_blas_arrays!`.
     _flat_blas_nodes::Union{Nothing, AbstractVector{BVHNode2}}
-    _flat_blas_prims::Union{Nothing, AbstractVector}        # see blas_array note
+    _flat_blas_prims::Union{Nothing, AbstractVector{<:Triangle}}
     _flat_blas_descs::Union{Nothing, AbstractVector{BLASDescriptor}}
 
     # GPU-adapted form, owned by sync!. Consumers read this via `tlas.static_tlas`
     # or `Adapt.adapt(backend, tlas)` per dispatch — do NOT cache across
     # mutations. See the TLAS docstring for the full invariant.
-    # `nothing` until the first sync!.
-    static_tlas::Union{Nothing, StaticTLAS}
+    # Initialized to a typed empty value and replaced by sync!.
+    static_tlas::StaticTLAS
 
     # Whether BVH topology needs rebuild (geometry added/removed)
     dirty::Bool
@@ -307,6 +296,39 @@ mutable struct TLAS{Backend} <: AbstractAccel
 
     # Counters
     next_handle_id::UInt32
+end
+
+const _CPUBLAS = BLAS{Vector{BVHNode2},Vector{Triangle{UInt32}}}
+const _CPUBLASArrays = BLASArrays{Vector{BVHNode2},Triangle{UInt32},Vector{Triangle{UInt32}}}
+const _CPUStaticTLAS = StaticTLAS{
+    Vector{BVHNode2},
+    Vector{InstanceDescriptor},
+    Vector{BVHNode2},
+    Vector{Triangle{UInt32}},
+    Vector{BLASDescriptor},
+}
+
+# Keep the public TLAS type parameterized only by backend while exposing the
+# CPU backend's fixed Vector representation to inference.
+@inline function Base.getproperty(tlas::TLAS{KA.CPU}, name::Symbol)
+    if name === :nodes
+        return getfield(tlas, :nodes)::Vector{BVHNode2}
+    elseif name === :instances
+        return getfield(tlas, :instances)::Vector{InstanceDescriptor}
+    elseif name === :blas_array
+        return getfield(tlas, :blas_array)::Vector{_CPUBLAS}
+    elseif name === :blas_storage
+        return getfield(tlas, :blas_storage)::Vector{_CPUBLASArrays}
+    elseif name === :_flat_blas_nodes
+        return getfield(tlas, :_flat_blas_nodes)::Union{Nothing,Vector{BVHNode2}}
+    elseif name === :_flat_blas_prims
+        return getfield(tlas, :_flat_blas_prims)::Union{Nothing,Vector{Triangle{UInt32}}}
+    elseif name === :_flat_blas_descs
+        return getfield(tlas, :_flat_blas_descs)::Union{Nothing,Vector{BLASDescriptor}}
+    elseif name === :static_tlas
+        return getfield(tlas, :static_tlas)::_CPUStaticTLAS
+    end
+    return getfield(tlas, name)
 end
 
 # Note: get_isbits_ptr is defined in multitypeset.jl and reused here
@@ -332,20 +354,42 @@ static = adapt(backend, tlas)  # StaticTLAS with isbits pointers for kernels
 ```
 """
 function TLAS(backend)
-    # GPU-first design: all arrays on backend from the start
+    # GPU-first design: all arrays on backend from the start. Allocate typed
+    # empty buffers so the TLAS remains concrete before its first push!.
+    nodes = KA.allocate(backend, BVHNode2, 0)
+    instances = KA.allocate(backend, InstanceDescriptor, 0)
+    primitives = KA.allocate(backend, Triangle{UInt32}, 0)
+    isbits_nodes = get_isbits_ptr(backend, nodes)
+    isbits_primitives = get_isbits_ptr(backend, primitives)
+    blas_array = KA.allocate(
+        backend,
+        BLAS{typeof(isbits_nodes),typeof(isbits_primitives)},
+        0,
+    )
+    blas_storage = BLASArrays{typeof(nodes),Triangle{UInt32},typeof(primitives)}[]
+    descriptors = Adapt.adapt(backend, BLASDescriptor[])
+    static_tlas = StaticTLAS(
+        Adapt.adapt(backend, nodes),
+        Adapt.adapt(backend, instances),
+        Adapt.adapt(backend, nodes),
+        Adapt.adapt(backend, primitives),
+        Adapt.adapt(backend, descriptors),
+        Bounds3(),
+    )
+
     tlas = TLAS(
         backend,
-        KA.allocate(backend, BVHNode2, 0),           # nodes (empty, rebuilt on sync!)
-        KA.allocate(backend, InstanceDescriptor, 0), # instances (direct GPU append)
-        allocate_empty_blas_array(backend),         # blas_array (GPU array of isbits BLASes)
+        nodes,
+        instances,
+        blas_array,
         Bounds3(),                                   # root_aabb
         Dict{TLASHandle, UnitRange{Int}}(),         # handle_to_range
         Set{TLASHandle}(),                          # deleted_handles
-        BLASArrays[],                                # blas_storage
+        blas_storage,
         nothing,                                     # _flat_blas_nodes
         nothing,                                     # _flat_blas_prims
         nothing,                                     # _flat_blas_descs
-        nothing,                                     # static_tlas (owned by sync!)
+        static_tlas,
         true,                                        # dirty (topology)
         false,                                       # transforms_dirty
         UInt32(1),                                   # next_handle_id
@@ -398,12 +442,6 @@ function free!(tlas::TLAS)
     return nothing
 end
 
-"""Helper to create initial empty BLAS array placeholder."""
-function allocate_empty_blas_array(_backend)
-    # Return nothing - the array will be created on first push with the correct type
-    return nothing
-end
-
 """Get the isbits pointer type for a given element type and backend."""
 function get_isbits_ptr_type(backend::KA.CPU, ::Type{T}) where T
     return Vector{T}  # On CPU, Vector is already isbits-compatible for our purposes
@@ -426,7 +464,7 @@ Note: The isbits BLAS is only used by management kernels that read root_aabb
 (inline data). For traversal, StaticTLAS uses flat arrays with offset-based
 indexing instead (see BLASDescriptor).
 """
-function to_isbits_blas(backend, blas::BLAS, blas_storage::Vector{BLASArrays})
+function to_isbits_blas(backend, blas::BLAS, blas_storage::AbstractVector{<:BLASArrays})
     push!(blas_storage, BLASArrays(blas.nodes, blas.primitives))
 
     # Get isbits device pointers
@@ -438,21 +476,13 @@ end
 
 """
 Append a single isbits BLAS to blas_array using GPU-friendly append!.
-Returns the (possibly new) blas_array.
 """
-function append_blas!(backend, blas_array, isbits_blas)
+function append_blas!(backend, blas_array::AbstractVector, isbits_blas)
     # Create a single-element array on CPU with the isbits BLAS, then adapt to backend
     single_arr = [isbits_blas]
     backend_arr = Adapt.adapt(backend, single_arr)
-
-    if blas_array === nothing
-        # First BLAS - create the array with correct type
-        return backend_arr
-    else
-        # Append to existing array
-        append!(blas_array, backend_arr)
-        return blas_array
-    end
+    append!(blas_array, backend_arr)
+    return blas_array
 end
 
 """
@@ -590,14 +620,16 @@ function build_and_append_blas!(tlas::TLAS, mesh::GeometryBasics.Mesh)
     has_meta = hasproperty(nmesh, :face_meta)
     n_faces = length(fs)
 
-    cpu_triangles = [begin
-            # After expand_faceviews, face_meta is per-vertex with all 3 verts sharing same value
-            meta = has_meta ? nmesh.face_meta[indices[3*(i-1)+1]] : UInt32(i)
-            build_triangle(verts, norms, uvs, indices, i, meta)
-        end
-        for i in 1:n_faces
+    cpu_triangles = Triangle{UInt32}[]
+    sizehint!(cpu_triangles, n_faces)
+    for i in 1:n_faces
         if !is_degenerate_face(verts, indices, i)
-    ]
+            # After expand_faceviews, face_meta is per-vertex with all 3 verts sharing same value
+            meta =
+                has_meta ? convert(UInt32, nmesh.face_meta[indices[3*(i-1)+1]]) : UInt32(i)
+            push!(cpu_triangles, build_triangle(verts, norms, uvs, indices, i, meta))
+        end
+    end
     isempty(cpu_triangles) && error("Geometry has no valid triangles")
 
     backend_triangles = Adapt.adapt(tlas.backend, cpu_triangles)
@@ -827,13 +859,15 @@ function update!(tlas::TLAS, handle::TLASHandle, new_geometry)
     has_meta = hasproperty(nmesh, :face_meta)
     n_faces = length(fs)
 
-    cpu_triangles = [begin
-            meta = has_meta ? nmesh.face_meta[indices[3*(i-1)+1]] : UInt32(i)
-            build_triangle(verts, norms, uvs, indices, i, meta)
-        end
-        for i in 1:n_faces
+    cpu_triangles = Triangle{UInt32}[]
+    sizehint!(cpu_triangles, n_faces)
+    for i in 1:n_faces
         if !is_degenerate_face(verts, indices, i)
-    ]
+            meta =
+                has_meta ? convert(UInt32, nmesh.face_meta[indices[3*(i-1)+1]]) : UInt32(i)
+            push!(cpu_triangles, build_triangle(verts, norms, uvs, indices, i, meta))
+        end
+    end
     isempty(cpu_triangles) && error("New geometry has no valid triangles")
 
     backend_triangles = Adapt.adapt(tlas.backend, cpu_triangles)
@@ -895,7 +929,7 @@ function sync!(tlas::TLAS)
     # True no-op when nothing changed and static_tlas is already built.
     # adapt(backend, tlas) calls this per dispatch — the fast path MUST be
     # allocation-free and must not issue a GPU synchronize.
-    if !tlas.dirty && !tlas.transforms_dirty && tlas.static_tlas !== nothing
+    if !tlas.dirty && !tlas.transforms_dirty
         return tlas
     end
 
@@ -905,10 +939,8 @@ function sync!(tlas::TLAS)
         rebuild_static_tlas!(tlas)
     elseif tlas.transforms_dirty
         refit_tlas!(tlas)
-        # refit updates AABBs in tlas.nodes in place — if static_tlas wraps the
-        # same backing buffer (normal case) it sees the new AABBs. If the field
-        # was never built yet, build it now.
-        tlas.static_tlas === nothing && rebuild_static_tlas!(tlas)
+        # refit updates AABBs in tlas.nodes in place, so static_tlas sees the
+        # new AABBs through the same backing buffer.
     else
         # Freshly-built TLAS, no mutations yet — still need a valid static_tlas
         # so `adapt(backend, tlas)` returns something usable.
@@ -932,9 +964,8 @@ function rebuild_static_tlas!(tlas::TLAS)
     if tlas._flat_blas_nodes === nothing
         # Empty scene — use correctly-typed empty backing arrays so the
         # StaticTLAS type parameters are still concrete.
-        prim_type = isempty(tlas.blas_storage) ? Triangle{UInt32} : eltype(tlas.blas_storage[1].primitives)
         empty_nodes = KA.allocate(backend, BVHNode2, 0)
-        empty_prims = KA.allocate(backend, prim_type, 0)
+        empty_prims = KA.allocate(backend, Triangle{UInt32}, 0)
         empty_descs = Adapt.adapt(backend, BLASDescriptor[])
         tlas.static_tlas = StaticTLAS(
             Adapt.adapt(backend, tlas.nodes),
@@ -947,12 +978,15 @@ function rebuild_static_tlas!(tlas::TLAS)
         return tlas
     end
 
+    flat_nodes = something(tlas._flat_blas_nodes)
+    flat_prims = something(tlas._flat_blas_prims)
+    flat_descs = something(tlas._flat_blas_descs)
     tlas.static_tlas = StaticTLAS(
         Adapt.adapt(backend, tlas.nodes),
         Adapt.adapt(backend, tlas.instances),
-        Adapt.adapt(backend, tlas._flat_blas_nodes),
-        Adapt.adapt(backend, tlas._flat_blas_prims),
-        Adapt.adapt(backend, tlas._flat_blas_descs),
+        Adapt.adapt(backend, flat_nodes),
+        Adapt.adapt(backend, flat_prims),
+        Adapt.adapt(backend, flat_descs),
         tlas.root_aabb,
     )
     return tlas
@@ -1020,7 +1054,7 @@ function compact_instances!(tlas::TLAS)
         push!(used_blas_indices, inst.blas_index)
     end
 
-    n_blas = tlas.blas_array === nothing ? 0 : length(tlas.blas_array)
+    n_blas = length(tlas.blas_array)
     if n_blas > 0 && length(used_blas_indices) < n_blas
         # Build old→new index mapping (only for referenced BLASes)
         sorted_used = sort!(collect(used_blas_indices))
@@ -1339,6 +1373,48 @@ end
     )
 end
 
+function cpu_set_parent_pointers!(nodes::Vector{BVHNode2}, n::Int)
+    for idx in Int32(1):Int32(n - 1)
+        child0_idx, new0, child1_idx, new1 = set_parents_for_node(idx, nodes)
+        @inbounds nodes[child0_idx] = new0
+        @inbounds nodes[child1_idx] = new1
+    end
+    return nodes
+end
+
+function cpu_refit_aabbs!(nodes::Vector{BVHNode2}, n::Int)
+    update_flags = zeros(UInt32, n - 1)
+    n32 = Int32(n)
+    for prim_idx in 1:n
+        leaf_idx = leaf_index(prim_idx, n32)
+        @inbounds parent_idx = nodes[leaf_idx].parent
+        while parent_idx != INVALID_NODE
+            @inbounds update_flags[parent_idx] += UInt32(1)
+            @inbounds update_flags[parent_idx] == UInt32(2) || break
+            @inbounds nodes[parent_idx] = refit_node_aabb(Int32(parent_idx), nodes, n32)
+            @inbounds parent_idx = nodes[parent_idx].parent
+        end
+    end
+    return nodes
+end
+
+function cpu_refit_tlas_aabbs!(nodes::Vector{BVHNode2}, n::Int)
+    update_flags = zeros(UInt32, n - 1)
+    n32 = Int32(n)
+    for instance_idx in 1:n
+        leaf_idx = n - 1 + instance_idx
+        @inbounds parent_idx = nodes[leaf_idx].parent
+        while parent_idx != INVALID_NODE
+            @inbounds update_flags[parent_idx] += UInt32(1)
+            @inbounds update_flags[parent_idx] == UInt32(2) || break
+            @inbounds nodes[parent_idx] =
+                refit_tlas_node_aabb(Int32(parent_idx), nodes, n32)
+            @inbounds parent_idx = nodes[parent_idx].parent
+        end
+    end
+    return nodes
+end
+
 # ==============================================================================
 # BLAS Construction (LBVH Algorithm)
 # ==============================================================================
@@ -1391,13 +1467,20 @@ function build_blas(
     morton_codes = KA.allocate(backend, UInt32, n)
 
     # Launch kernel: Calculate Morton codes
-    calc_kernel! = calculate_morton_codes_kernel!(backend)
-    calc_kernel!(morton_codes, primitives, scene_min, scene_extent, ndrange=n)
+    if backend isa KA.CPU
+        for i in 1:n
+            @inbounds morton_codes[i] =
+                calculate_morton_code_for_prim(i, primitives, scene_min, scene_extent)
+        end
+    else
+        calc_kernel! = calculate_morton_codes_kernel!(backend)
+        calc_kernel!(morton_codes, primitives, scene_min, scene_extent, ndrange=n)
+    end
 
     # Sort primitives by Morton codes
     # AcceleratedKernels only supports GPU backends, use Julia's sortperm for CPU
-    perm = AK.sortperm(morton_codes)
-    KA.synchronize(backend)  # Ensure sort temp buffers aren't freed while GPU is still using them
+    perm = backend isa KA.CPU ? sortperm(morton_codes) : AK.sortperm(morton_codes)
+    backend isa KA.CPU || KA.synchronize(backend)
     morton_codes = morton_codes[perm]
     primitives = primitives[perm]
 
@@ -1408,29 +1491,50 @@ function build_blas(
         Point3f(0), Point3f(0), Point3f(0), Point3f(0),
         INVALID_NODE, INVALID_NODE, INVALID_NODE
     )
-    fill_kernel! = fill_bvhnode2_kernel!(backend)
-    fill_kernel!(nodes, empty_node, ndrange=length(nodes))
+    if backend isa KA.CPU
+        fill!(nodes, empty_node)
+    else
+        fill_kernel! = fill_bvhnode2_kernel!(backend)
+        fill_kernel!(nodes, empty_node, ndrange=length(nodes))
+    end
 
     # Launch kernel: Emit topology (only if n > 1, i.e., there are internal nodes)
     if n > 1
-        topo_kernel! = emit_topology_kernel!(backend)
-        topo_kernel!(nodes, morton_codes, Int32(n), ndrange=n-1)
+        if backend isa KA.CPU
+            for idx in Int32(1):Int32(n - 1)
+                @inbounds nodes[idx] = build_topology_for_node(idx, morton_codes, Int32(n))
+            end
+            cpu_set_parent_pointers!(nodes, n)
+        else
+            topo_kernel! = emit_topology_kernel!(backend)
+            topo_kernel!(nodes, morton_codes, Int32(n), ndrange=n-1)
 
-        # Launch kernel: Set parent pointers
-        parent_kernel! = set_parent_pointers_kernel!(backend)
-        parent_kernel!(nodes, Int32(n), ndrange=n-1)
+            # Launch kernel: Set parent pointers
+            parent_kernel! = set_parent_pointers_kernel!(backend)
+            parent_kernel!(nodes, Int32(n), ndrange=n-1)
+        end
     end
 
     # Launch kernel: Create leaf nodes
-    leaf_kernel! = create_leaf_nodes_kernel!(backend)
-    leaf_kernel!(nodes, primitives, Int32(n), ndrange=n)
-    # Ensure leaf writes are visible before the cross-workgroup atomic refit pass.
-    KA.synchronize(backend)
+    if backend isa KA.CPU
+        for i in 1:n
+            leaf_node_idx = n - 1 + i
+            @inbounds parent_node = nodes[leaf_node_idx]
+            @inbounds nodes[leaf_node_idx] =
+                create_leaf_for_prim(i, primitives, parent_node, Int32(n))
+        end
+        cpu_refit_aabbs!(nodes, n)
+    else
+        leaf_kernel! = create_leaf_nodes_kernel!(backend)
+        leaf_kernel!(nodes, primitives, Int32(n), ndrange=n)
+        # Ensure leaf writes are visible before the cross-workgroup atomic refit pass.
+        KA.synchronize(backend)
 
-    # Refit AABBs bottom-up (parallel using atomic counters)
-    update_flags = KA.zeros(backend, UInt32, n - 1)  # One flag per internal node
-    refit_kernel! = refit_aabbs_kernel!(backend)
-    refit_kernel!(nodes, update_flags, Int32(n), ndrange=n)
+        # Refit AABBs bottom-up (parallel using atomic counters)
+        update_flags = KA.zeros(backend, UInt32, n - 1)  # One flag per internal node
+        refit_kernel! = refit_aabbs_kernel!(backend)
+        refit_kernel!(nodes, update_flags, Int32(n), ndrange=n)
+    end
 
     # Compute root AABB - check if root is interior or leaf
     # Use explicit copy to CPU to avoid scalar indexing issues on GPU
@@ -1491,9 +1595,16 @@ function build_tlas_topology(blas_array, instances, backend)
     aabb_maxs = KA.allocate(backend, Point3f, n)
 
     # Launch kernel to compute world AABBs in parallel
-    aabb_kernel! = compute_instance_aabbs_kernel!(backend)
-    aabb_kernel!(aabb_mins, aabb_maxs, instances, blas_array, ndrange=n)
-    KA.synchronize(backend)
+    if backend isa KA.CPU
+        for i in 1:n
+            @inbounds aabb_mins[i], aabb_maxs[i] =
+                compute_instance_world_aabb(instances[i], blas_array)
+        end
+    else
+        aabb_kernel! = compute_instance_aabbs_kernel!(backend)
+        aabb_kernel!(aabb_mins, aabb_maxs, instances, blas_array, ndrange=n)
+        KA.synchronize(backend)
+    end
 
     # Copy results to CPU and compute scene AABB via reduction
     cpu_mins = Array(aabb_mins)
@@ -1522,9 +1633,16 @@ function build_tlas_topology(blas_array, instances, backend)
 
     # Calculate Morton codes on same backend as input
     morton_codes = KA.allocate(backend, UInt32, n)
-    calc_kernel! = calculate_tlas_morton_codes_kernel!(backend)
-    calc_kernel!(morton_codes, instances, blas_array, scene_min, scene_extent, ndrange=n)
-    KA.synchronize(backend)
+    if backend isa KA.CPU
+        for i in 1:n
+            @inbounds morton_codes[i] =
+                calculate_tlas_morton_code(i, instances, blas_array, scene_min, scene_extent)
+        end
+    else
+        calc_kernel! = calculate_tlas_morton_codes_kernel!(backend)
+        calc_kernel!(morton_codes, instances, blas_array, scene_min, scene_extent, ndrange=n)
+        KA.synchronize(backend)
+    end
 
     # Sort instances by Morton codes.
     # On Lava, merge_sort_by_key! with a 64-bit Int payload can corrupt the
@@ -1546,8 +1664,12 @@ function build_tlas_topology(blas_array, instances, backend)
         Point3f(0), Point3f(0), Point3f(0), Point3f(0),
         INVALID_NODE, INVALID_NODE, INVALID_NODE
     )
-    fill_kernel! = fill_bvhnode2_kernel!(backend)
-    fill_kernel!(nodes, empty_node, ndrange=length(nodes))
+    if backend isa KA.CPU
+        fill!(nodes, empty_node)
+    else
+        fill_kernel! = fill_bvhnode2_kernel!(backend)
+        fill_kernel!(nodes, empty_node, ndrange=length(nodes))
+    end
 
     # Single-instance case: trivial TLAS
     if n == 1
@@ -1563,28 +1685,52 @@ function build_tlas_topology(blas_array, instances, backend)
             INVALID_NODE, UInt32(original_idx - 1),
             INVALID_NODE
         )
-        cpu_nodes = [leaf_node]
-        copyto!(nodes, Adapt.adapt(backend, cpu_nodes))
+        if backend isa KA.CPU
+            nodes[1] = leaf_node
+        else
+            cpu_nodes = [leaf_node]
+            copyto!(nodes, Adapt.adapt(backend, cpu_nodes))
+        end
 
         return (nodes, world_aabb)
     end
 
     # Multi-instance case: build proper LBVH
-    # Launch kernel: Emit topology (reuse BLAS topology kernel - same algorithm)
-    topo_kernel! = emit_topology_kernel!(backend)
-    topo_kernel!(nodes, morton_codes, Int32(n), ndrange=n-1)
-    # Launch kernel: Set parent pointers
-    parent_kernel! = set_parent_pointers_kernel!(backend)
-    parent_kernel!(nodes, Int32(n), ndrange=n-1)
-    # Launch kernel: Create TLAS leaf nodes (different from BLAS - stores AABBs, not vertices)
-    leaf_kernel! = create_tlas_leaf_nodes_kernel!(backend)
-    leaf_kernel!(nodes, sorted_indices, instances, blas_array, Int32(n), ndrange=n)
-    # Ensure leaf writes are visible before the cross-workgroup atomic refit pass.
-    KA.synchronize(backend)
-    # Refit AABBs bottom-up (parallel using atomic counters)
-    update_flags = KA.zeros(backend, UInt32, n - 1)
-    refit_kernel! = refit_tlas_aabbs_kernel!(backend)
-    refit_kernel!(nodes, update_flags, Int32(n), ndrange=n)
+    if backend isa KA.CPU
+        for idx in Int32(1):Int32(n - 1)
+            @inbounds nodes[idx] =
+                build_tlas_topology_for_node(idx, morton_codes, Int32(n))
+        end
+        cpu_set_parent_pointers!(nodes, n)
+        for i in 1:n
+            leaf_node_idx = n - 1 + i
+            @inbounds parent = nodes[leaf_node_idx].parent
+            @inbounds nodes[leaf_node_idx] = create_tlas_leaf_for_instance(
+                i,
+                sorted_indices,
+                instances,
+                blas_array,
+                parent,
+            )
+        end
+        cpu_refit_tlas_aabbs!(nodes, n)
+    else
+        # Launch kernel: Emit topology (reuse BLAS topology kernel - same algorithm)
+        topo_kernel! = emit_topology_kernel!(backend)
+        topo_kernel!(nodes, morton_codes, Int32(n), ndrange=n-1)
+        # Launch kernel: Set parent pointers
+        parent_kernel! = set_parent_pointers_kernel!(backend)
+        parent_kernel!(nodes, Int32(n), ndrange=n-1)
+        # Launch kernel: Create TLAS leaf nodes (different from BLAS - stores AABBs, not vertices)
+        leaf_kernel! = create_tlas_leaf_nodes_kernel!(backend)
+        leaf_kernel!(nodes, sorted_indices, instances, blas_array, Int32(n), ndrange=n)
+        # Ensure leaf writes are visible before the cross-workgroup atomic refit pass.
+        KA.synchronize(backend)
+        # Refit AABBs bottom-up (parallel using atomic counters)
+        update_flags = KA.zeros(backend, UInt32, n - 1)
+        refit_kernel! = refit_tlas_aabbs_kernel!(backend)
+        refit_kernel!(nodes, update_flags, Int32(n), ndrange=n)
+    end
 
     # Get root AABB (copy to CPU to avoid scalar indexing)
     root_node = Array(nodes[1:1])[1]
@@ -2200,17 +2346,41 @@ function refit_tlas!(tlas::TLAS)
     n == 0 && (tlas.transforms_dirty = false; return tlas)
     backend = tlas.backend
 
-    # Update leaf node AABBs from new transforms (kernel)
-    # blas_array is only used for root_aabb (inline data, safe on Metal)
-    leaf_kernel! = update_tlas_leaf_aabbs_kernel!(backend)
-    leaf_kernel!(tlas.nodes, tlas.instances, tlas.blas_array, Int32(n), ndrange=n)
-    KA.synchronize(backend)
-    # Refit internal nodes bottom-up using atomic counters
-    if n > 1
-        update_flags = KA.zeros(backend, UInt32, n - 1)
-        refit_kernel! = refit_tlas_aabbs_kernel!(backend)
-        refit_kernel!(tlas.nodes, update_flags, Int32(n), ndrange=n)
+    # Update leaf node AABBs from new transforms.
+    if backend isa KA.CPU
+        for i in 1:n
+            leaf_node_idx = n - 1 + i
+            @inbounds old_node = tlas.nodes[leaf_node_idx]
+            @inbounds inst = tlas.instances[Int(old_node.child1) + 1]
+            @inbounds local_aabb = tlas.blas_array[inst.blas_index].root_aabb
+            world_aabb = Bounds3()
+            for c in 1:8
+                world_corner = transform_point(inst.transform, corner(local_aabb, c))
+                world_aabb = world_aabb ∪ Bounds3(world_corner)
+            end
+            @inbounds tlas.nodes[leaf_node_idx] = BVHNode2(
+                world_aabb.p_min,
+                world_aabb.p_max,
+                Point3f(0),
+                Point3f(0),
+                old_node.child0,
+                old_node.child1,
+                old_node.parent
+            )
+        end
+        n > 1 && cpu_refit_tlas_aabbs!(tlas.nodes, n)
+    else
+        # blas_array is only used for root_aabb (inline data, safe on Metal)
+        leaf_kernel! = update_tlas_leaf_aabbs_kernel!(backend)
+        leaf_kernel!(tlas.nodes, tlas.instances, tlas.blas_array, Int32(n), ndrange=n)
         KA.synchronize(backend)
+        # Refit internal nodes bottom-up using atomic counters
+        if n > 1
+            update_flags = KA.zeros(backend, UInt32, n - 1)
+            refit_kernel! = refit_tlas_aabbs_kernel!(backend)
+            refit_kernel!(tlas.nodes, update_flags, Int32(n), ndrange=n)
+            KA.synchronize(backend)
+        end
     end
 
     # Propagate the refitted root-node AABB back to the cached world bound so
@@ -2223,9 +2393,23 @@ end
 
 function update_instance_transforms!(tlas::TLAS, transforms::AbstractVector{Mat3x4f}, n_to_update::Integer)
     backend = KA.get_backend(transforms)
-    kernel! = update_instance_transforms_kernel!(backend)
-    kernel!(tlas.instances, transforms, Int32(n_to_update), ndrange=n_to_update)
-    KA.synchronize(backend)
+    if backend isa KA.CPU
+        for i in 1:n_to_update
+            @inbounds old_inst = tlas.instances[i]
+            @inbounds transform = transforms[i]
+            @inbounds tlas.instances[i] = InstanceDescriptor(
+                old_inst.blas_index,
+                old_inst.instance_id,
+                transform,
+                mat3x4_inverse(transform),
+                old_inst.flags
+            )
+        end
+    else
+        kernel! = update_instance_transforms_kernel!(backend)
+        kernel!(tlas.instances, transforms, Int32(n_to_update), ndrange=n_to_update)
+        KA.synchronize(backend)
+    end
     tlas.transforms_dirty = true
     return nothing
 end
@@ -2238,9 +2422,24 @@ update_instance_transforms!(tlas::TLAS, transforms::AbstractVector{Mat4f}, n_to_
 
 function update_instance_transforms!(tlas::TLAS, transforms::AbstractVector{Mat3x4f}, n_to_update::Integer, first_idx::Integer)
     backend = KA.get_backend(transforms)
-    kernel! = update_instance_transforms_offset_kernel!(backend)
-    kernel!(tlas.instances, transforms, Int32(n_to_update), Int32(first_idx), ndrange=n_to_update)
-    KA.synchronize(backend)
+    if backend isa KA.CPU
+        for i in 1:n_to_update
+            inst_idx = first_idx + i - 1
+            @inbounds old_inst = tlas.instances[inst_idx]
+            @inbounds transform = transforms[i]
+            @inbounds tlas.instances[inst_idx] = InstanceDescriptor(
+                old_inst.blas_index,
+                old_inst.instance_id,
+                transform,
+                mat3x4_inverse(transform),
+                old_inst.flags
+            )
+        end
+    else
+        kernel! = update_instance_transforms_offset_kernel!(backend)
+        kernel!(tlas.instances, transforms, Int32(n_to_update), Int32(first_idx), ndrange=n_to_update)
+        KA.synchronize(backend)
+    end
     tlas.transforms_dirty = true
     return nothing
 end
@@ -2332,10 +2531,7 @@ Get the element type of primitives stored in the TLAS.  Returns the element
 type of the first BLAS's primitives; defaults to `Triangle{UInt32}` when the
 TLAS has no BLASes yet.
 """
-function Base.eltype(tlas::TLAS)
-    isempty(tlas.blas_storage) && return Triangle{UInt32}
-    return eltype(tlas.blas_storage[1].primitives)
-end
+Base.eltype(::TLAS) = Triangle{UInt32}
 
 function Base.eltype(::StaticTLAS{NA, IA, BNA, BPA, DA}) where {NA, IA, BNA, BPA, DA}
     return eltype(BPA)
@@ -2402,7 +2598,7 @@ end
 
 Return number of unique BLAS geometries in the TLAS.
 """
-n_geometries(tlas::TLAS) = tlas.blas_array === nothing ? 0 : length(tlas.blas_array)
+n_geometries(tlas::TLAS) = length(tlas.blas_array)
 n_geometries(tlas::StaticTLAS) = length(tlas.blas_descriptors)
 
 """
